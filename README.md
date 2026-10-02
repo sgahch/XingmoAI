@@ -5,6 +5,7 @@
 ## 已完成的第一轮能力
 
 - 对外聊天页：星魔品牌、流式回复、新建会话、历史会话持久化。
+- 对话框加号支持上传 TXT、Markdown、CSV、JSON、LOG、DOCX 文件，以及 PNG、JPG、GIF、WEBP 图片；文本正文会作为本次回答的临时参考资料，图片会以视觉输入发送给已配置的视觉模型（单文件不超过 10 MB，不写入聊天历史）。
 - 星魔控制台：运营概览、API Key 创建、对话记录、内部网关配置。
 - 开发者页：OpenAI Chat Completions 兼容接口示例。
 - API 门面：`/v1/models`、`/v1/chat/completions`；对外模型名称固定为 `xingmo-chat`。

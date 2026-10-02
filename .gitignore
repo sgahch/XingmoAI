@@ -28,3 +28,5 @@ restart_result.txt
 
 # 本地工具状态
 .workbuddy-ai/
+
+deploy/.env

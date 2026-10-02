@@ -1,0 +1,13 @@
+.git
+.gitignore
+new-api
+data
+infra
+README.md
+docs
+docx_images
+rendered_docx
+.workbuddy
+.tunnel
+**/__pycache__
+**/*.pyc
