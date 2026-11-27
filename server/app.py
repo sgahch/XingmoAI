@@ -943,7 +943,7 @@ def extract_pdf_text(raw: bytes) -> str:
     return normalize_knowledge_text("\n\n".join(pages))
 
 
-def decode_knowledge_upload(payload: dict) -> tuple[str, str]:
+def decode_knowledge_upload(payload: dict, *, max_bytes: int | None = None) -> tuple[str, str]:
     """Return normalized text and a safe source type for an optional upload."""
     source_type = str(payload.get("source_type", "text")).strip().lower()[:20] or "text"
     file_name = str(payload.get("file_name", "")).strip().lower()
@@ -954,8 +954,8 @@ def decode_knowledge_upload(payload: dict) -> tuple[str, str]:
             raw = base64.b64decode(file_base64, validate=True)
         except (ValueError, base64.binascii.Error) as exc:
             raise ValueError("上传文件编码无效，请重新选择文件") from exc
-        if len(raw) > 10 * 1024 * 1024:
-            raise ValueError("上传文件不能超过 10 MB")
+        if max_bytes is not None and len(raw) > max_bytes:
+            raise ValueError(f"上传文件不能超过 {max_bytes // (1024 * 1024)} MB")
         if source_type == "docx" or file_name.endswith(".docx"):
             return extract_docx_text(raw), "docx"
         if source_type == "pdf" or file_name.endswith(".pdf"):
@@ -1001,7 +1001,7 @@ def decode_chat_reference(payload: dict) -> tuple[str, str] | None:
         "file_name": file_name,
         "source_type": "docx" if suffix == ".docx" else suffix.lstrip("."),
         "file_base64": file_base64,
-    })
+    }, max_bytes=CHAT_UPLOAD_MAX_BYTES)
     text = normalize_knowledge_text(text)
     if not text:
         raise ValueError("上传文件没有可读取的文字内容")
