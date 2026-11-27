@@ -1406,17 +1406,34 @@ def session_for(user_id: str) -> str:
     return token
 
 
+def _row_to_upstream_config(
+    row: sqlite3.Row,
+    *,
+    source: str,
+    expose_real_models: bool | None = None,
+) -> dict[str, object]:
+    return {
+        "mode": row["upstream_mode"],
+        "protocol": row["upstream_protocol"],
+        "base_url": row["upstream_base_url"],
+        "api_key": row["upstream_api_key"],
+        "model": row["upstream_model"],
+        "expose_real_models": bool(row["expose_real_models"]) if expose_real_models is None else expose_real_models,
+        "source": source,
+    }
+
+
 def upstream_config(user_id: str | None = None) -> dict[str, object]:
     """Resolve a normalized upstream channel config.
 
     A user's explicitly configured custom channel takes priority. A ``demo`` row
-    created by the registration flow means "use the shared default" rather than
-    forcing every new account into local simulation mode. This lets the deployed
-    global production channel serve new users and API keys automatically while
-    preserving an explicit per-user custom override when one exists.
+    created by the registration flow (or an anonymous guest request) inherits
+    the administrator's configured channel so guests and new accounts use the
+    admin-configured production channel by default, falling back to the global
+    ``settings`` table when no admin channel is active.
     """
-    if user_id:
-        with db() as connection:
+    with db() as connection:
+        if user_id:
             is_admin = bool(connection.execute(
                 "SELECT 1 FROM users WHERE id = ? AND username = ?", (user_id, ADMIN_USERNAME)
             ).fetchone())
@@ -1424,18 +1441,22 @@ def upstream_config(user_id: str | None = None) -> dict[str, object]:
                 "SELECT upstream_mode, upstream_protocol, upstream_base_url, upstream_api_key, upstream_model, expose_real_models FROM user_settings WHERE user_id = ?",
                 (user_id,),
             ).fetchone()
-        # Registration historically created a demo row for every account. Treat
-        # that placeholder as inheritance so the production global channel is
-        # used by new and existing regular users. Admin settings remain explicit.
-        if row and (is_admin or row["upstream_mode"] != "demo"):
-            return {
-                "mode": row["upstream_mode"],
-                "protocol": row["upstream_protocol"],
-                "base_url": row["upstream_base_url"],
-                "api_key": row["upstream_api_key"],
-                "model": row["upstream_model"],
-                "expose_real_models": bool(row["expose_real_models"]),
-            }
+            if row and (is_admin or row["upstream_mode"] != "demo"):
+                return _row_to_upstream_config(row, source="account")
+
+        admin_row = connection.execute(
+            """SELECT user_settings.upstream_mode, user_settings.upstream_protocol,
+                      user_settings.upstream_base_url, user_settings.upstream_api_key,
+                      user_settings.upstream_model, user_settings.expose_real_models
+                 FROM user_settings
+                 JOIN users ON users.id = user_settings.user_id
+                WHERE users.username = ?
+                LIMIT 1""",
+            (ADMIN_USERNAME,),
+        ).fetchone()
+        if admin_row and admin_row["upstream_mode"] != "demo":
+            return _row_to_upstream_config(admin_row, source="global", expose_real_models=False)
+
     config = read_settings()
     return {
         "mode": config.get("upstream_mode", "demo"),
@@ -1444,6 +1465,7 @@ def upstream_config(user_id: str | None = None) -> dict[str, object]:
         "api_key": config.get("upstream_api_key") or config.get("newapi_token", ""),
         "model": config.get("upstream_model", ""),
         "expose_real_models": False,
+        "source": "global",
     }
 
 
@@ -2522,6 +2544,18 @@ class StarDevilHandler(SimpleHTTPRequestHandler):
                      upstream_model=excluded.upstream_model,
                      expose_real_models=excluded.expose_real_models""",
                 (uid, mode, protocol, base_url, api_key, model, expose),
+            )
+            # Keep the global settings table aligned with the admin channel so
+            # guests, regular accounts, and fallback callers stay consistent.
+            connection.executemany(
+                "INSERT INTO settings (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+                [
+                    ("upstream_mode", mode),
+                    ("upstream_protocol", protocol),
+                    ("upstream_base_url", base_url),
+                    ("upstream_api_key", api_key),
+                    ("upstream_model", model),
+                ],
             )
         self.json_response({"ok": True, "upstream_mode": mode, "expose_real_models": bool(expose)})
 

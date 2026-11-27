@@ -267,6 +267,95 @@ class AgentContextTests(unittest.TestCase):
         answer = app.simulated_answer("公司的报销制度是什么？", history=[], knowledge_mode=True)
         self.assertIn("知识库中暂未找到", answer)
 
+    def test_guest_and_regular_user_inherit_admin_channel_config(self) -> None:
+        with app.db() as connection:
+            connection.execute(
+                """UPDATE user_settings
+                      SET upstream_mode = 'custom',
+                          upstream_protocol = 'openai',
+                          upstream_base_url = 'https://admin.example/v1',
+                          upstream_api_key = 'sk-admin-secret',
+                          upstream_model = 'gpt-4o-mini',
+                          expose_real_models = 1
+                    WHERE user_id = 'user-admin'"""
+            )
+            connection.execute(
+                """INSERT INTO user_settings (user_id, upstream_mode, upstream_protocol, upstream_base_url, upstream_api_key, upstream_model, expose_real_models)
+                   VALUES (?, 'demo', 'openai', '', '', '', 0)""",
+                (self.user_id,),
+            )
+
+        guest_cfg = app.upstream_config(None)
+        self.assertEqual(guest_cfg["mode"], "custom")
+        self.assertEqual(guest_cfg["base_url"], "https://admin.example/v1")
+        self.assertEqual(guest_cfg["api_key"], "sk-admin-secret")
+        self.assertEqual(guest_cfg["model"], "gpt-4o-mini")
+        self.assertFalse(guest_cfg["expose_real_models"])
+        self.assertEqual(guest_cfg["source"], "global")
+
+        regular_cfg = app.upstream_config(self.user_id)
+        self.assertEqual(regular_cfg["mode"], "custom")
+        self.assertEqual(regular_cfg["model"], "gpt-4o-mini")
+        self.assertEqual(regular_cfg["source"], "global")
+
+        admin_cfg = app.upstream_config("user-admin")
+        self.assertTrue(admin_cfg["expose_real_models"])
+        self.assertEqual(admin_cfg["source"], "account")
+
+    def test_guest_chat_uses_admin_knowledge_and_upstream_model(self) -> None:
+        with app.db() as connection:
+            connection.execute(
+                """UPDATE user_settings
+                      SET upstream_mode = 'custom',
+                          upstream_protocol = 'openai',
+                          upstream_base_url = 'https://admin.example/v1',
+                          upstream_api_key = 'sk-admin-secret',
+                          upstream_model = 'gpt-4o-mini'
+                    WHERE user_id = 'user-admin'"""
+            )
+            connection.execute(
+                "INSERT INTO knowledge_documents (id, name, source_type, chunk_count, created_at, owner_user_id, content) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("doc-admin-kb", "星魔能力介绍", "text", 1, app.utc_now(), "user-admin", "星魔支持算力调度与私有化大模型部署。"),
+            )
+            connection.execute(
+                "INSERT INTO knowledge_chunks (document_id, chunk_index, content) VALUES (?, ?, ?)",
+                ("doc-admin-kb", 0, "星魔支持算力调度与私有化大模型部署。"),
+            )
+
+        captured: dict[str, object] = {}
+
+        def fake_upstream_deltas(messages, context="", config=None):
+            captured["context"] = context
+            captured["config"] = config
+            yield "星魔支持算力调度与私有化大模型部署 [S1]。"
+
+        class FakeHandler(app.StarDevilHandler):
+            def __init__(self):
+                self.headers = {}
+                self.path = "/api/chat"
+                self.wfile = __import__("io").BytesIO()
+                self.close_connection = False
+
+            def send_response(self, code, message=None):
+                captured["status"] = code
+
+            def send_header(self, keyword, value):
+                pass
+
+            def end_headers(self):
+                pass
+
+        handler = FakeHandler()
+        with patch.object(app, "llm_classify_via_upstream", return_value={"intent": "knowledge"}), \
+             patch.object(app, "upstream_deltas", side_effect=fake_upstream_deltas):
+            handler.chat({"message": "介绍一下星魔可以为企业提供哪些能力", "mode": "smart"})
+
+        output = handler.wfile.getvalue().decode("utf-8")
+        self.assertEqual(captured["config"]["model"], "gpt-4o-mini")
+        self.assertIn("星魔能力介绍", captured["context"])
+        self.assertIn("星魔支持算力调度与私有化大模型部署 [S1]。", output)
+        self.assertNotIn("以上回答仅基于当前已导入的企业资料", output)
+
 
 if __name__ == "__main__":
     unittest.main()
