@@ -30,3 +30,6 @@ restart_result.txt
 .workbuddy-ai/
 
 deploy/.env
+
+# Local deployment secrets (Windows DPAPI)
+.secrets/

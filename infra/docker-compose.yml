@@ -17,6 +17,8 @@ services:
       XINGMO_SMS_CODE_PARAM: ${XINGMO_SMS_CODE_PARAM:-code}
       XINGMO_SMS_CONTENT: ${XINGMO_SMS_CONTENT:-}
       XINGMO_TTS_VOICE: ${XINGMO_TTS_VOICE:-zh-CN-XiaoxiaoNeural}
+      XINGMO_TTS_RATE: ${XINGMO_TTS_RATE:--4%}
+      XINGMO_TTS_PITCH: ${XINGMO_TTS_PITCH:--1Hz}
     volumes:
       - ../data:/app/data
     expose:

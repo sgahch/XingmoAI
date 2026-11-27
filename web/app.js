@@ -1,7 +1,15 @@
-const state = { route: location.pathname === '/' ? '/chat' : location.pathname, conversations: [], conversationId: null, dashboard: null, keys: [], user: null, guestRemaining: 100, guestLimit: 100, pendingAttachment: null };
+const state = { route: location.pathname === '/' ? '/chat' : location.pathname, conversations: [], conversationId: null, dashboard: null, keys: [], user: null, guestRemaining: 100, guestLimit: 100, pendingAttachment: null, chatMode: 'smart' };
 const app = document.querySelector('#app');
 const api = async (url, options) => { const response = await fetch(url, {...(options||{}), credentials: 'same-origin'}); let data = null; try { data = await response.json(); } catch(e) { data = null; } if (!response.ok) { const detail = data && (typeof data.message === 'string' ? data.message : (typeof data.error === 'string' ? data.error : data.error && data.error.message)); throw new Error(detail || ('请求未完成（HTTP ' + response.status + '）')); } return data; };
 const escapeHtml = (text) => String(text).replace(/[&<>'"]/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[char]));
+const passwordValidationError = password => {
+  if (password.length < 8) return '密码至少 8 位，且需包含大写字母、小写字母、数字和特殊字符';
+  if (!/[A-Z]/.test(password)) return '密码需包含至少 1 个大写字母';
+  if (!/[a-z]/.test(password)) return '密码需包含至少 1 个小写字母';
+  if (!/\d/.test(password)) return '密码需包含至少 1 个数字';
+  if (!/[^A-Za-z0-9]/.test(password)) return '密码需包含至少 1 个特殊字符';
+  return '';
+};
 
 // AI responses are Markdown. Render it in the browser instead of exposing the
 // model's source syntax, while escaping all user/model content first.
@@ -115,10 +123,10 @@ async function renderChat() {
       <section class="doubao-stage">
         <div id="chatScroll" class="doubao-scroll"><div id="chatContent">${state.conversationId ? '<div class="message-list"></div>' : welcome()}</div></div>
         <div class="doubao-composer-wrap"><div class="doubao-composer">
-          <input id="fileInput" type="file" hidden accept=".txt,.md,.markdown,.csv,.json,.log,.docx,image/png,image/jpeg,image/gif,image/webp,text/plain,text/markdown,text/csv,application/json,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
+          <input id="fileInput" type="file" hidden accept=".txt,.md,.markdown,.csv,.json,.log,.docx,.pdf,image/png,image/jpeg,image/gif,image/webp,text/plain,text/markdown,text/csv,application/json,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document">
           <div id="attachmentPreview" class="attachment-preview" aria-live="polite"></div>
-          <textarea id="prompt" placeholder="发消息给星魔" aria-label="输入问题"></textarea>
-          <div class="composer-tools"><div><button type="button" class="tool-plus" title="上传文件作为参考" aria-label="上传文件作为参考">+</button><button type="button" class="composer-tool">智能对话</button><button type="button" class="composer-tool">企业知识</button></div><button id="send" class="doubao-send" disabled title="发送消息">↑</button></div>
+          <textarea id="prompt" placeholder="${state.chatMode === 'knowledge' ? '请输入要查询的企业知识问题' : '发消息给星魔'}" aria-label="输入问题"></textarea>
+          <div class="composer-tools"><div><button type="button" class="tool-plus" title="上传文件作为参考" aria-label="上传文件作为参考">+</button><button type="button" class="composer-tool ${state.chatMode === 'smart' ? 'active' : ''}" data-chat-mode="smart" aria-pressed="${state.chatMode === 'smart'}" title="普通对话、上下文记忆、时间和天气查询">智能对话</button><button type="button" class="composer-tool ${state.chatMode === 'knowledge' ? 'active' : ''}" data-chat-mode="knowledge" aria-pressed="${state.chatMode === 'knowledge'}" title="优先基于企业知识库回答，并显示资料来源">企业知识</button></div><button id="send" class="doubao-send" disabled title="发送消息">↑</button></div>
         </div><p class="composer-note">${state.user ? '星魔可能会生成不准确信息，请以实际业务资料为准' : `访客还可发送 ${state.guestRemaining} 条消息 · 注册登录后永久免费无限使用`}</p></div>
       </section>
     </section>
@@ -144,18 +152,58 @@ async function newChat(){state.conversationId=null; await renderChat();}
 async function openConversation(id, refresh=true){state.conversationId=id;if(refresh)return renderChat();closeSidebar();const messages=await api(`/api/conversations/${id}`);const list=document.querySelector('.message-list');if(!list)return;list.innerHTML=messages.map(message=>messageHtml(message.role,message.content,message.sources||[])).join('');document.querySelector('#chatScroll').scrollTop=999999;}
 function messageAvatar(role){return role==='assistant'?'<img src="/assets/stardevil-mark.png" alt="星魔">':escapeHtml(state.user?.username?.trim()?.[0]?.toUpperCase()||'访');}
 function sourceHtml(sources){return `<div class="source-list"><span>参考资料</span>${sources.map(source=>`<b title="相关度 ${Number(source.score||0).toFixed(2)}">${escapeHtml(source.name)}${source.chunk_index===undefined?'':` · 片段 ${Number(source.chunk_index)+1}`}</b>`).join('')}</div>`;}
-// Prefer the browser TTS in a normal browser, and use server-generated MP3 audio
-// first inside an iframe/WebView where speechSynthesis is often unavailable.
-const speechState={button:null,runId:0,speaking:false,loading:false,audio:null,audioUrl:'',audioText:'',mode:null};
-function speechButtonHtml(){return '<button type="button" class="message-speak" data-action="speak-message" title="播放回答" aria-label="播放回答">🔊</button>';}
-function setSpeechButton(button,icon,title,label=''){if(!button)return;button.textContent=icon;button.title=title;button.setAttribute('aria-label',label||title);button.classList.toggle('speaking',icon==='⏹');}
+// Prefer the server-generated neural MP3. Embedded apps need a slightly
+// different path because a WebView may drop the original tap permission after
+// an async fetch/blob step. Keep one real audio element in the DOM so both
+// paths work in Android/iOS WebViews as well as normal browsers.
+const speechState={button:null,runId:0,speaking:false,loading:false,audio:null,audioUrl:'',audioText:'',mode:null,request:null};
+function speechIconHtml(icon){
+  if(icon==='🔊')return '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M3.5 8.25h3l4-3.25v10l-4-3.25h-3z"/><path d="M13.25 8a3 3 0 0 1 0 4"/><path d="M15.75 5.75a6 6 0 0 1 0 8.5"/></svg>';
+  if(icon==='⏹')return '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><rect class="solid" x="6" y="6" width="8" height="8" rx="1.2"/></svg>';
+  if(icon==='▶')return '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path class="solid" d="m7 4.75 7 5.25-7 5.25z"/></svg>';
+  return '<span aria-hidden="true">'+escapeHtml(icon)+'</span>';
+}
+function copyIconHtml(){return '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><rect x="7" y="3.5" width="8.5" height="10" rx="1.5"></rect><path d="M12.5 16.5H5.8A2.3 2.3 0 0 1 3.5 14.2V7.8"></path></svg>';}
+function copyButtonHtml(){return '<button type="button" class="message-copy" data-action="copy-message" title="复制回答" aria-label="复制回答">'+copyIconHtml()+'</button>';}
+function speechButtonHtml(){return '<button type="button" class="message-speak" data-action="speak-message" title="播放回答" aria-label="播放回答">'+speechIconHtml('🔊')+'</button>';}
+function assistantActionsHtml(){return '<div class="message-actions">'+copyButtonHtml()+speechButtonHtml()+'</div>';}
+function setSpeechButton(button,icon,title,label=''){if(!button)return;button.innerHTML=speechIconHtml(icon);button.title=title;button.setAttribute('aria-label',label||title);button.classList.toggle('speaking',icon==='⏹');}
+function likelyCompatibilityApp(){
+  const ua=navigator.userAgent||'';
+  let framed=false;try{framed=window.top!==window.self;}catch(error){framed=true;}
+  const embeddedUa=/\bwv\b|;\s*wv\)|WebView|XingHudong|miniProgram|MicroMessenger|WeChat|DingTalk|Lark|Feishu/i.test(ua);
+  const iosWebView=/(iPhone|iPad|iPod)/i.test(ua)&&/AppleWebKit/i.test(ua)&&!/Safari/i.test(ua);
+  const standalone=Boolean(navigator.standalone);
+  return framed||embeddedUa||iosWebView||standalone;
+}
+function directTtsIsSafe(text){
+  // Keep the URL comfortably below common WebView/proxy request-line limits.
+  return String(text||'').length<=520&&encodeURIComponent(String(text||'')).length<=1900;
+}
+function ensureSpeechAudio(){
+  if(speechState.audio&&speechState.audio.isConnected)return speechState.audio;
+  const audio=document.createElement('audio');
+  audio.preload='none';audio.controls=false;audio.volume=1;audio.playbackRate=1;
+  audio.setAttribute('playsinline','');audio.setAttribute('webkit-playsinline','');audio.setAttribute('aria-hidden','true');
+  audio.style.cssText='position:fixed;left:-10000px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;';
+  (document.body||document.documentElement).appendChild(audio);speechState.audio=audio;return audio;
+}
+function clearSpeechAudio(){
+  const audio=speechState.audio;
+  if(audio){audio.pause();audio.removeAttribute('src');try{audio.load();}catch(error){}}
+  if(speechState.audioUrl){URL.revokeObjectURL(speechState.audioUrl);}
+  speechState.audioUrl='';speechState.audioText='';
+}
+function resetSpeechForFallback(button){
+  clearSpeechAudio();speechState.button=button;speechState.speaking=false;speechState.loading=false;speechState.mode=null;speechState.request=null;
+}
 function stopSpeech(){
   speechState.runId+=1;
+  if(speechState.request){speechState.request.abort();speechState.request=null;}
   if('speechSynthesis' in window) window.speechSynthesis.cancel();
-  if(speechState.audio){speechState.audio.pause();speechState.audio.removeAttribute('src');speechState.audio.load();}
-  if(speechState.audioUrl){URL.revokeObjectURL(speechState.audioUrl);}
+  clearSpeechAudio();
   setSpeechButton(speechState.button,'🔊','播放回答');
-  speechState.button=null;speechState.speaking=false;speechState.loading=false;speechState.audio=null;speechState.audioUrl='';speechState.audioText='';speechState.mode=null;
+  speechState.button=null;speechState.speaking=false;speechState.loading=false;speechState.mode=null;
 }
 function speechTextChunks(text,maxLength=220){
   const normalized=String(text||'').replace(/```[\s\S]*?```/g,'代码内容略').replace(/\s+/g,' ').trim();
@@ -163,22 +211,19 @@ function speechTextChunks(text,maxLength=220){
   const chunks=[];let remaining=normalized;
   while(remaining.length>maxLength){
     let cut=-1;
-    for(const mark of ['。','！','？','；','。','!','?',';','，',',',' ']){const index=remaining.lastIndexOf(mark,maxLength);if(index>cut)cut=index;}
+    for(const mark of ['。','！','？','；','。','!','?',';', '，',',',' ']){const index=remaining.lastIndexOf(mark,maxLength);if(index>cut)cut=index;}
     if(cut<80)cut=maxLength;
     chunks.push(remaining.slice(0,cut+1).trim());remaining=remaining.slice(cut+1).trim();
   }
   if(remaining)chunks.push(remaining);
   return chunks;
 }
-function likelyEmbeddedRuntime(){
-  let inFrame=false;try{inFrame=window.top!==window.self;}catch(error){inFrame=true;}
-  return inFrame||/;\s*wv\)|\bwv\b|WebView|miniProgram|XingHudong/i.test(navigator.userAgent||'');
-}
 function browserSpeechSupported(){return 'speechSynthesis' in window&&'SpeechSynthesisUtterance' in window;}
 function startBrowserSpeech(button,text,runId){
   const chunks=speechTextChunks(text);if(!chunks.length){toast('没有可播放的回答内容');return;}
   const voices=window.speechSynthesis.getVoices();
-  const voice=voices.find(item=>/^zh[-_]CN/i.test(item.lang))||voices.find(item=>/^zh/i.test(item.lang));
+  const chinese=voices.filter(item=>/^zh/i.test(item.lang));
+  const voice=chinese.find(item=>/(Xiaoxiao|Xiaoyi|Yunxi|Yunyang|Microsoft|Neural)/i.test(item.name))||chinese.find(item=>/^zh[-_]CN/i.test(item.lang))||chinese[0];
   speechState.button=button;speechState.speaking=true;speechState.loading=false;speechState.mode='browser';
   setSpeechButton(button,'⏹','停止播放','停止播放');
   let index=0;
@@ -187,35 +232,70 @@ function startBrowserSpeech(button,text,runId){
     if(runId!==speechState.runId)return;
     if(index>=chunks.length){finish();return;}
     const utterance=new SpeechSynthesisUtterance(chunks[index++]);
-    utterance.lang=voice?.lang||'zh-CN';utterance.rate=1;utterance.pitch=1;if(voice)utterance.voice=voice;
+    utterance.lang=voice?.lang||'zh-CN';utterance.rate=0.94;utterance.pitch=0.98;utterance.volume=1;if(voice)utterance.voice=voice;
     utterance.onend=playNext;utterance.onerror=finish;window.speechSynthesis.speak(utterance);
   };
   playNext();
 }
-async function playServerAudio(button,text,runId){
-  if(speechState.audio&&speechState.audioText===text&&speechState.button===button){
-    try{await speechState.audio.play();speechState.speaking=true;speechState.loading=false;speechState.mode='audio';setSpeechButton(button,'⏹','停止播放','停止播放');return;}catch(error){setSpeechButton(button,'▶','再次播放','再次播放');toast('当前内嵌环境阻止了音频播放，请再次点击按钮');return;}
+async function playCompatibilityAudio(button,text,runId){
+  const audio=ensureSpeechAudio();clearSpeechAudio();
+  speechState.button=button;speechState.loading=true;speechState.speaking=true;speechState.mode='audio-loading';
+  setSpeechButton(button,'⏹','停止播放','停止播放');
+  audio.preload='auto';audio.onended=()=>{if(runId===speechState.runId)stopSpeech();};
+  audio.onerror=()=>{if(runId!==speechState.runId)return;audio.onerror=null;clearSpeechAudio();speechState.speaking=false;speechState.loading=false;speechState.mode=null;setSpeechButton(button,'▶','再次播放','再次播放');toast('兼容应用未能加载语音，请再次点击按钮');};
+  audio.src=`/api/tts?text=${encodeURIComponent(text)}`;audio.load();
+  try{
+    // Call play immediately, before awaiting a fetch, while the WebView still
+    // considers this call part of the user's tap gesture.
+    await Promise.resolve(audio.play());
+    if(runId!==speechState.runId)return;
+    speechState.loading=false;speechState.speaking=true;speechState.mode='audio';speechState.audioText=text;
+  }catch(error){
+    if(runId===speechState.runId){clearSpeechAudio();speechState.speaking=false;speechState.loading=false;speechState.mode=null;setSpeechButton(button,'▶','再次播放','再次播放');}
+    throw error;
   }
-  speechState.button=button;speechState.loading=true;speechState.mode='audio-loading';setSpeechButton(button,'…','正在准备语音','正在准备语音');
-  const response=await fetch('/api/tts',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify({text})});
+}
+async function playServerAudio(button,text,runId){
+  const audio=ensureSpeechAudio();
+  if(speechState.audioText===text&&speechState.button===button&&audio.src){
+    try{await Promise.resolve(audio.play());speechState.speaking=true;speechState.loading=false;speechState.mode='audio';setSpeechButton(button,'⏹','停止播放','停止播放');return;}
+    catch(error){setSpeechButton(button,'▶','再次播放','再次播放');throw error;}
+  }
+  clearSpeechAudio();speechState.button=button;speechState.loading=true;speechState.mode='audio-loading';setSpeechButton(button,'…','正在准备语音','正在准备语音');
+  const controller=new AbortController();speechState.request=controller;
+  let response;
+  try{
+    response=await fetch('/api/tts',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',signal:controller.signal,body:JSON.stringify({text})});
+  }finally{
+    if(speechState.request===controller)speechState.request=null;
+  }
   if(!response.ok){let detail='语音服务暂时不可用';try{const data=await response.json();detail=data.error||detail;}catch(error){}throw new Error(detail);}
   const blob=await response.blob();
   if(runId!==speechState.runId)return;
-  const url=URL.createObjectURL(blob);const audio=new Audio(url);audio.preload='auto';
-  speechState.audio=audio;speechState.audioUrl=url;speechState.audioText=text;speechState.button=button;speechState.loading=false;speechState.mode='audio-ready';
+  const url=URL.createObjectURL(blob);audio.src=url;audio.preload='auto';audio.volume=1;audio.playbackRate=1;audio.load();
+  speechState.audioUrl=url;speechState.audioText=text;speechState.button=button;speechState.loading=false;speechState.mode='audio-ready';
   audio.onended=()=>{if(runId===speechState.runId)stopSpeech();};
-  audio.onerror=()=>{if(runId===speechState.runId){stopSpeech();toast('语音音频播放失败');}};
-  try{await audio.play();speechState.speaking=true;speechState.mode='audio';setSpeechButton(button,'⏹','停止播放','停止播放');}
-  catch(error){setSpeechButton(button,'▶','再次播放','再次播放');toast('语音已准备好，请再次点击按钮播放');}
+  audio.onerror=()=>{if(runId!==speechState.runId)return;audio.onerror=null;clearSpeechAudio();speechState.speaking=false;speechState.loading=false;speechState.mode=null;setSpeechButton(button,'▶','再次播放','再次播放');toast('语音音频播放失败，请再次点击按钮');};
+  try{await Promise.resolve(audio.play());speechState.speaking=true;speechState.mode='audio';setSpeechButton(button,'⏹','停止播放','停止播放');}
+  catch(error){setSpeechButton(button,'▶','再次播放','再次播放');speechState.mode='audio-ready';throw error;}
 }
 async function speakMessage(button){
   const bubble=button.closest('.message')?.querySelector('.bubble');const text=bubble?.textContent?.trim();
   if(!text){toast('没有可播放的回答内容');return;}
-  if(speechState.button===button&&speechState.mode==='audio-ready'){const runId=speechState.runId;await playServerAudio(button,text,runId);return;}
+  if(speechState.button===button&&speechState.mode==='audio-ready'){const runId=speechState.runId;try{await playServerAudio(button,text,runId);}catch(error){toast('语音已准备好，请再次点击按钮播放');}return;}
   if(speechState.button===button&&(speechState.speaking||speechState.loading)){stopSpeech();return;}
   stopSpeech();const runId=speechState.runId;
-  if(!likelyEmbeddedRuntime()&&browserSpeechSupported()){startBrowserSpeech(button,text,runId);return;}
-  try{await playServerAudio(button,text,runId);}catch(error){if(runId!==speechState.runId)return;if(browserSpeechSupported()){toast('内嵌音频暂不可用，尝试浏览器语音');startBrowserSpeech(button,text,runId);}else{stopSpeech();toast(error.message||'当前环境不支持语音播放');}}
+  try{
+    if(likelyCompatibilityApp()&&directTtsIsSafe(text)){
+      try{await playCompatibilityAudio(button,text,runId);return;}
+      catch(error){if(runId!==speechState.runId)return;resetSpeechForFallback(button);}
+    }
+    await playServerAudio(button,text,runId);
+  }catch(error){
+    if(runId!==speechState.runId)return;
+    if(browserSpeechSupported()){toast('云端语音暂不可用，切换为浏览器语音');startBrowserSpeech(button,text,runId);}
+    else{resetSpeechForFallback(button);toast(error.message||'当前环境不支持语音播放');}
+  }
 }
 function attachmentIconHtml(attachment, imageClass='attachment-icon'){
   if(attachment?.kind==='image' && attachment.mime_type && attachment.file_base64){
@@ -225,10 +305,10 @@ function attachmentIconHtml(attachment, imageClass='attachment-icon'){
   return `<span class="${imageClass}" aria-hidden="true">📎</span>`;
 }
 function attachmentHtml(attachment){if(!attachment)return '';return `<div class="message-attachment">${attachmentIconHtml(attachment,'attachment-icon')}<span>${escapeHtml(attachment.file_name)}</span></div>`;}
-function messageHtml(role, content, sources=[], attachment=null){const isAssistant=role==='assistant';return `<article class="message ${isAssistant?'ai':'user'}"><div class="badge">${messageAvatar(role)}</div><div class="message-content"><div class="bubble${isAssistant?' markdown-content':''}">${isAssistant?markdownToHtml(content):escapeHtml(content)}</div>${!isAssistant?attachmentHtml(attachment):''}${isAssistant?speechButtonHtml():''}${isAssistant&&sources.length?sourceHtml(sources):''}</div></article>`;}
+function messageHtml(role, content, sources=[], attachment=null){const isAssistant=role==='assistant';return `<article class="message ${isAssistant?'ai':'user'}"><div class="badge">${messageAvatar(role)}</div><div class="message-content"><div class="bubble${isAssistant?' markdown-content':''}">${isAssistant?markdownToHtml(content):escapeHtml(content)}</div>${!isAssistant?attachmentHtml(attachment):''}${isAssistant?assistantActionsHtml():''}</div></article>`;}
 const CHAT_FILE_MAX_BYTES = 10 * 1024 * 1024;
 const CHAT_IMAGE_MIME_TYPES = {'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.webp':'image/webp'};
-const CHAT_TEXT_EXTENSIONS = ['.txt','.md','.markdown','.csv','.json','.log','.docx'];
+const CHAT_TEXT_EXTENSIONS = ['.txt','.md','.markdown','.csv','.json','.log','.docx','.pdf'];
 function renderAttachmentPreview(){
   const preview=document.querySelector('#attachmentPreview');
   if(!preview)return;
@@ -242,7 +322,7 @@ async function handleAttachmentSelection(file){
   if(!file)return;
   const suffix=`.${file.name.split('.').pop()?.toLowerCase()||''}`;
   const isImage=Object.prototype.hasOwnProperty.call(CHAT_IMAGE_MIME_TYPES,suffix);
-  if(!isImage && !CHAT_TEXT_EXTENSIONS.includes(suffix)){toast('暂仅支持 TXT、Markdown、CSV、JSON、LOG、DOCX、PNG、JPG、GIF 和 WEBP 文件');return;}
+  if(!isImage && !CHAT_TEXT_EXTENSIONS.includes(suffix)){toast('暂仅支持 TXT、Markdown、CSV、JSON、LOG、DOCX、PDF、PNG、JPG、GIF 和 WEBP 文件');return;}
   if(file.size>CHAT_FILE_MAX_BYTES){toast('文件不能超过 10 MB');return;}
   try{
     const dataUrl=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result||''));reader.onerror=()=>reject(new Error('文件读取失败'));reader.readAsDataURL(file);});
@@ -263,20 +343,30 @@ async function sendMessage(){
   let list=document.querySelector('.message-list');
   if(!list){document.querySelector('#chatContent').innerHTML='<div class="message-list"></div>';list=document.querySelector('.message-list');}
   list.insertAdjacentHTML('beforeend',messageHtml('user',message,[],attachment));
-  list.insertAdjacentHTML('beforeend',`<article class="message ai" id="assistantPending"><div class="badge">${messageAvatar('assistant')}</div><div class="message-content"><div class="bubble markdown-content"><span class="typing"><i></i><i></i><i></i></span></div>${speechButtonHtml()}</div></article>`);
+  list.insertAdjacentHTML('beforeend',`<article class="message ai" id="assistantPending"><div class="badge">${messageAvatar('assistant')}</div><div class="message-content"><div class="bubble markdown-content"><span class="typing"><i></i><i></i><i></i></span></div></div></article>`);
   document.querySelector('#chatScroll').scrollTop=999999;
   try {
-    const response=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify({conversation_id:state.conversationId,message,attachment})});
+    const response=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},credentials:'same-origin',body:JSON.stringify({conversation_id:state.conversationId,message,attachment,mode:state.chatMode,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,locale:navigator.language})});
     if(!response.ok){let detail='对话服务暂不可用';try{const data=await response.json();detail=data.message||(typeof data.error==='string'?data.error:data.error?.message)||detail;if(data.guest)state.guestRemaining=Number(data.guest.remaining||0);}catch{}throw new Error(detail);}
     const guestRemaining=response.headers.get('X-Guest-Messages-Remaining');
     if(guestRemaining!==null){state.guestRemaining=Number(guestRemaining);document.querySelector('.composer-note').textContent=`访客还可发送 ${state.guestRemaining} 条消息 · 注册登录后永久免费无限使用`;}
     state.conversationId=response.headers.get('X-Conversation-Id')||state.conversationId;
-    const reader=response.body.getReader(); const decoder=new TextDecoder(); let buffer='',answer='',sources=[]; const target=document.querySelector('#assistantPending .bubble');
-    while(true){
-      const {value,done}=await reader.read(); if(done)break; buffer+=decoder.decode(value,{stream:true}); const events=buffer.split('\n\n'); buffer=events.pop();
-      events.forEach(event=>{const dataLine=event.split('\n').find(line=>line.startsWith('data: '));if(!dataLine)return;try{const data=JSON.parse(dataLine.slice(6));if(data.delta){answer+=data.delta;target.innerHTML=markdownToHtml(answer);document.querySelector('#chatScroll').scrollTop=999999;}if(data.sources){sources=data.sources;}}catch{}});
+    let buffer='',answer='',sources=[]; const target=document.querySelector('#assistantPending .bubble');
+    const consumeEvent=event=>{const eventName=(event.split(/\r?\n/).find(line=>line.startsWith('event: '))||'').slice(7);const dataLine=event.split(/\r?\n/).find(line=>line.startsWith('data: '));if(!dataLine)return;try{const data=JSON.parse(dataLine.slice(6));if(eventName==='status'&&data.message&&!answer){target.innerHTML=`<span class=\"tool-status\">${escapeHtml(data.message)}</span>`;}if(data.delta){answer+=data.delta;target.innerHTML=markdownToHtml(answer);document.querySelector('#chatScroll').scrollTop=999999;}if(data.sources){sources=data.sources;}}catch{}};
+    const consumeChunk=chunk=>{buffer+=chunk;const events=buffer.split(/\r?\n\r?\n/);buffer=events.pop()||'';events.forEach(consumeEvent);};
+    if(response.body&&typeof response.body.getReader==='function'){
+      const reader=response.body.getReader(); const decoder=new TextDecoder();
+      while(true){const {value,done}=await reader.read();if(done)break;consumeChunk(decoder.decode(value,{stream:true}));}
+      consumeChunk(decoder.decode());
+    }else{
+      // Older embedded WebViews may expose fetch but not ReadableStream/getReader.
+      consumeChunk(await response.text());
     }
-    answer=pinAssistantIdentity(message,answer);target.innerHTML=markdownToHtml(answer);if(sources.length)document.querySelector('#assistantPending .message-content')?.insertAdjacentHTML('beforeend',sourceHtml(sources));
+    if(buffer.trim())consumeEvent(buffer);
+    answer=pinAssistantIdentity(message,answer);target.innerHTML=markdownToHtml(answer);
+    const assistantContent=document.querySelector('#assistantPending .message-content');
+    if(answer.trim())assistantContent?.insertAdjacentHTML('beforeend',assistantActionsHtml());
+    // Source metadata remains available to the model and persistence layer but is intentionally hidden from chat replies.
   } catch (error) { document.querySelector('#assistantPending .bubble').textContent=error.message||'对话服务暂不可用'; }
   document.querySelector('#assistantPending')?.removeAttribute('id'); if(state.user){await loadConversations();const history=document.querySelector('#conversationList');if(history){history.innerHTML=conversationList();document.querySelectorAll('[data-conversation]').forEach(button=>button.addEventListener('click',()=>openConversation(button.dataset.conversation)));}} else {const note=document.querySelector('.composer-note');if(state.guestRemaining<=0){note.innerHTML='访客额度已用完，请 <button class="inline-link" data-route="/login">注册 / 登录</button> 后继续使用';bindRoutes();}}
 }
@@ -412,7 +502,7 @@ async function renderLogin(){
   let countdownTimer = null;
   const form = document.querySelector('#authForm');
   const tabs = [...document.querySelectorAll('.auth-tabs button')];
-  const verificationFields = (passwordLabel, buttonLabel) => `<div class="field"><label>手机号</label><input id="authPhone" inputmode="numeric" maxlength="11" placeholder="请输入中国大陆手机号" autocomplete="tel" required></div><div class="field"><label>短信验证码</label><div style="display:flex;gap:8px"><input id="authCode" inputmode="numeric" maxlength="6" placeholder="请输入6位验证码" autocomplete="one-time-code" required style="min-width:0;flex:1"><button id="sendCode" class="button" type="button" style="white-space:nowrap;padding:0 13px">获取验证码</button></div></div><div class="field"><label>${passwordLabel}</label><input id="authPass" type="password" placeholder="至少6位" autocomplete="new-password" minlength="6" required></div><div class="field"><label>确认密码</label><input id="authPassConfirm" type="password" placeholder="再次输入密码" autocomplete="new-password" minlength="6" required></div><button id="authSubmit" class="button dark" type="submit" style="margin-top:6px">${buttonLabel}</button>`;
+  const verificationFields = (passwordLabel, buttonLabel) => `<div class="field"><label>手机号</label><input id="authPhone" inputmode="numeric" maxlength="11" placeholder="请输入中国大陆手机号" autocomplete="tel" required></div><div class="field"><label>短信验证码</label><div style="display:flex;gap:8px"><input id="authCode" inputmode="numeric" maxlength="6" placeholder="请输入6位验证码" autocomplete="one-time-code" required style="min-width:0;flex:1"><button id="sendCode" class="button" type="button" style="white-space:nowrap;padding:0 13px">获取验证码</button></div></div><div class="field"><label>${passwordLabel}</label><input id="authPass" type="password" placeholder="至少8位，含大小写、数字和特殊字符" autocomplete="new-password" minlength="8" required></div><div class="field"><label>确认密码</label><input id="authPassConfirm" type="password" placeholder="再次输入密码" autocomplete="new-password" minlength="8" required></div><button id="authSubmit" class="button dark" type="submit" style="margin-top:6px">${buttonLabel}</button>`;
   const renderForm = () => {
     if (mode === 'login') {
       form.innerHTML = `<div class="field"><label>用户名 / 手机号</label><input id="authUser" placeholder="请输入用户名或手机号" autocomplete="username" required></div><div class="field"><label>密码</label><input id="authPass" type="password" placeholder="请输入密码" autocomplete="current-password" required></div><div style="text-align:right;margin-top:-4px"><button class="inline-link" id="openReset" type="button">忘记密码？</button></div><button id="authSubmit" class="button dark" type="submit" style="margin-top:10px">登录</button>`;
@@ -455,6 +545,8 @@ async function renderLogin(){
       const password = document.querySelector('#authPass').value;
       const confirm = document.querySelector('#authPassConfirm').value;
       if (!phone || !code || !password || !confirm) return toast('请完整填写注册信息');
+      const passwordError = passwordValidationError(password);
+      if (passwordError) return toast(passwordError);
       if (password !== confirm) return toast('两次输入的密码不一致');
       body = {phone, code, password};
       endpoint = 'register';
@@ -469,7 +561,7 @@ async function renderLogin(){
 }
 
 async function renderResetPassword(){
-  app.innerHTML = `<main class="auth-shell"><div class="auth-card"><div class="auth-brand">${logo}<span>星魔<small>STARDEVIL</small></span></div><h1>忘记密码</h1><p class="auth-hint">通过已绑定的手机号验证后，即可重置登录密码。</p><form id="resetForm" class="auth-form"><div class="field"><label>手机号</label><input id="resetPhone" inputmode="numeric" maxlength="11" placeholder="请输入已绑定的手机号" autocomplete="tel" required></div><div class="field"><label>短信验证码</label><div style="display:flex;gap:8px"><input id="resetCode" inputmode="numeric" maxlength="6" placeholder="请输入6位验证码" autocomplete="one-time-code" required style="min-width:0;flex:1"><button id="resetSendCode" class="button" type="button" style="white-space:nowrap;padding:0 13px">获取验证码</button></div></div><div class="field"><label>新密码</label><input id="resetPass" type="password" placeholder="至少6位" autocomplete="new-password" minlength="6" required></div><div class="field"><label>确认密码</label><input id="resetPassConfirm" type="password" placeholder="再次输入密码" autocomplete="new-password" minlength="6" required></div><button id="resetSubmit" class="button dark" type="submit" style="margin-top:6px">重置密码并登录</button></form><button class="inline-link" data-route="/login" style="display:block;margin:18px auto 0">返回登录</button><button class="button" data-route="/chat" style="width:100%;margin-top:14px">先体验访客聊天</button></div></main>`;
+  app.innerHTML = `<main class="auth-shell"><div class="auth-card"><div class="auth-brand">${logo}<span>星魔<small>STARDEVIL</small></span></div><h1>忘记密码</h1><p class="auth-hint">通过已绑定的手机号验证后，即可重置登录密码。</p><form id="resetForm" class="auth-form"><div class="field"><label>手机号</label><input id="resetPhone" inputmode="numeric" maxlength="11" placeholder="请输入已绑定的手机号" autocomplete="tel" required></div><div class="field"><label>短信验证码</label><div style="display:flex;gap:8px"><input id="resetCode" inputmode="numeric" maxlength="6" placeholder="请输入6位验证码" autocomplete="one-time-code" required style="min-width:0;flex:1"><button id="resetSendCode" class="button" type="button" style="white-space:nowrap;padding:0 13px">获取验证码</button></div></div><div class="field"><label>新密码</label><input id="resetPass" type="password" placeholder="至少8位，含大小写、数字和特殊字符" autocomplete="new-password" minlength="8" required></div><div class="field"><label>确认密码</label><input id="resetPassConfirm" type="password" placeholder="再次输入密码" autocomplete="new-password" minlength="8" required></div><button id="resetSubmit" class="button dark" type="submit" style="margin-top:6px">重置密码并登录</button></form><button class="inline-link" data-route="/login" style="display:block;margin:18px auto 0">返回登录</button><button class="button" data-route="/chat" style="width:100%;margin-top:14px">先体验访客聊天</button></div></main>`;
   bindRoutes();
   let countdownTimer = null;
   const sendButton = document.querySelector('#resetSendCode');
@@ -494,6 +586,8 @@ async function renderResetPassword(){
     const password = document.querySelector('#resetPass').value;
     const confirm = document.querySelector('#resetPassConfirm').value;
     if (!phone || !code || !password || !confirm) return toast('请完整填写重置密码信息');
+    const passwordError = passwordValidationError(password);
+    if (passwordError) return toast(passwordError);
     if (password !== confirm) return toast('两次输入的密码不一致');
     try {
       const response = await fetch('/api/auth/reset-password', {method:'POST', headers:{'Content-Type':'application/json'}, credentials:'same-origin', body:JSON.stringify({phone, code, password})});
@@ -504,4 +598,4 @@ async function renderResetPassword(){
   });
 }
 
-app.addEventListener('click',event=>{const speakButton=event.target.closest('[data-action="speak-message"]');if(speakButton){event.preventDefault();speakMessage(speakButton);return;}const copyButton=event.target.closest('[data-copy-value]');if(copyButton){event.preventDefault();copyText(copyButton.dataset.copyValue);return;}const logout=event.target.closest('[data-action="logout"]');if(logout){event.preventDefault();doLogout();return;}const sidebarToggle=event.target.closest('[data-action="toggle-sidebar"]');if(sidebarToggle){event.preventDefault();if(isMobile()){setSidebar(!document.querySelector('.chat-shell').classList.contains('sidebar-open'));}else{document.querySelector('.chat-shell').classList.toggle('sidebar-collapsed');}return;}const scrim=event.target.closest('[data-action="close-sidebar"]');if(scrim){event.preventDefault();closeSidebar();return;}const prompt=event.target.closest('[data-prompt]');if(prompt){const input=document.querySelector('#prompt');input.value=prompt.dataset.prompt;input.focus();document.querySelector('#send').disabled=false;}const open=event.target.closest('[data-open-chat]');if(open){state.conversationId=open.dataset.openChat;navigate('/chat');}});render();
+app.addEventListener('click',event=>{const modeButton=event.target.closest('[data-chat-mode]');if(modeButton){event.preventDefault();state.chatMode=modeButton.dataset.chatMode==='knowledge'?'knowledge':'smart';document.querySelectorAll('[data-chat-mode]').forEach(button=>{const active=button.dataset.chatMode===state.chatMode;button.classList.toggle('active',active);button.setAttribute('aria-pressed',String(active));});const promptInput=document.querySelector('#prompt');if(promptInput){promptInput.placeholder=state.chatMode==='knowledge'?'请输入要查询的企业知识问题':'发消息给星魔';}return;}const copyMessageButton=event.target.closest('[data-action="copy-message"]');if(copyMessageButton){event.preventDefault();const answer=copyMessageButton.closest('.message')?.querySelector('.bubble')?.innerText?.trim()||'';if(!answer){toast('没有可复制的回答内容');return;}copyText(answer,'回答已复制').then(copied=>{if(!copied)return;copyMessageButton.classList.add('copied');copyMessageButton.title='已复制';copyMessageButton.setAttribute('aria-label','已复制');window.setTimeout(()=>{copyMessageButton.classList.remove('copied');copyMessageButton.title='复制回答';copyMessageButton.setAttribute('aria-label','复制回答');},1600);});return;}const speakButton=event.target.closest('[data-action="speak-message"]');if(speakButton){event.preventDefault();speakMessage(speakButton);return;}const copyButton=event.target.closest('[data-copy-value]');if(copyButton){event.preventDefault();copyText(copyButton.dataset.copyValue);return;}const logout=event.target.closest('[data-action="logout"]');if(logout){event.preventDefault();doLogout();return;}const sidebarToggle=event.target.closest('[data-action="toggle-sidebar"]');if(sidebarToggle){event.preventDefault();if(isMobile()){setSidebar(!document.querySelector('.chat-shell').classList.contains('sidebar-open'));}else{document.querySelector('.chat-shell').classList.toggle('sidebar-collapsed');}return;}const scrim=event.target.closest('[data-action="close-sidebar"]');if(scrim){event.preventDefault();closeSidebar();return;}const prompt=event.target.closest('[data-prompt]');if(prompt){const input=document.querySelector('#prompt');input.value=prompt.dataset.prompt;input.focus();document.querySelector('#send').disabled=false;}const open=event.target.closest('[data-open-chat]');if(open){state.conversationId=open.dataset.openChat;navigate('/chat');}});render();
